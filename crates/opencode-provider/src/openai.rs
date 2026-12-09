@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use futures::{stream, StreamExt};
+use futures::{StreamExt, stream};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -212,6 +212,10 @@ struct LegacySseParserState {
     reasoning_open: bool,
 }
 
+fn bearer_authorization(api_key: &str) -> Option<String> {
+    (!api_key.trim().is_empty()).then(|| format!("Bearer {api_key}"))
+}
+
 impl OpenAIProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self::with_config(OpenAIConfig {
@@ -315,10 +319,7 @@ impl OpenAIProvider {
         self.legacy_only
     }
 
-    fn parse_legacy_sse_data(
-        data: &str,
-        state: &mut LegacySseParserState,
-    ) -> Vec<StreamEvent> {
+    fn parse_legacy_sse_data(data: &str, state: &mut LegacySseParserState) -> Vec<StreamEvent> {
         let mut events = Vec::new();
 
         if data == "[DONE]" {
@@ -396,8 +397,7 @@ impl OpenAIProvider {
                             });
                         }
                         for tc in tool_calls {
-                            let index =
-                                tc.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
                             let id = if let Some(id) = tc.get("id").and_then(Value::as_str) {
                                 let id = id.to_string();
                                 state.tool_call_ids.insert(index, id.clone());
@@ -656,7 +656,9 @@ impl OpenAIProvider {
                 url: Arc::new(move |path, _model| Self::responses_url(base_url.as_deref(), path)),
                 headers: Arc::new(move || {
                     let mut h = HashMap::new();
-                    h.insert("Authorization".to_string(), format!("Bearer {}", api_key));
+                    if let Some(value) = bearer_authorization(&api_key) {
+                        h.insert("Authorization".to_string(), value);
+                    }
                     if let Some(org) = &org {
                         h.insert("OpenAI-Organization".to_string(), org.clone());
                     }
@@ -730,8 +732,10 @@ impl OpenAIProvider {
         let mut req_builder = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
             .header("Content-Type", "application/json");
+        if let Some(value) = bearer_authorization(&self.config.api_key) {
+            req_builder = req_builder.header("Authorization", value);
+        }
 
         if let Some(org) = &self.config.organization {
             req_builder = req_builder.header("OpenAI-Organization", org);
@@ -749,19 +753,16 @@ impl OpenAIProvider {
             return Err(ProviderError::ApiError(format!("{}: {}", status, body)));
         }
 
-        let body = response
-            .text()
-            .await
-            .map_err(|e| {
-                let mut msg = e.to_string();
-                let mut source = std::error::Error::source(&e);
-                while let Some(cause) = source {
-                    msg.push_str(": ");
-                    msg.push_str(&cause.to_string());
-                    source = cause.source();
-                }
-                ProviderError::ApiError(msg)
-            })?;
+        let body = response.text().await.map_err(|e| {
+            let mut msg = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                msg.push_str(": ");
+                msg.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            ProviderError::ApiError(msg)
+        })?;
 
         // Some OpenAI-compatible providers (e.g. ZhipuAI) return SSE-formatted
         // streaming data even for non-streaming requests. Detect and reassemble.
@@ -822,8 +823,10 @@ impl OpenAIProvider {
                         }
                         if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                             for tc in tcs {
-                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                let entry = tool_calls.entry(idx).or_insert((None, None, String::new()));
+                                let idx =
+                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let entry =
+                                    tool_calls.entry(idx).or_insert((None, None, String::new()));
                                 if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                                     entry.0 = Some(id.to_string());
                                 }
@@ -831,7 +834,9 @@ impl OpenAIProvider {
                                     if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
                                         entry.1 = Some(name.to_string());
                                     }
-                                    if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                    if let Some(args) =
+                                        func.get("arguments").and_then(|v| v.as_str())
+                                    {
                                         entry.2.push_str(args);
                                     }
                                 }
@@ -874,9 +879,17 @@ impl OpenAIProvider {
                 index: Some(0),
                 message: Some(RawMessage {
                     role: Some("assistant".to_string()),
-                    content: if content.is_empty() { None } else { Some(content) },
+                    content: if content.is_empty() {
+                        None
+                    } else {
+                        Some(content)
+                    },
                     tool_calls: raw_tool_calls,
-                    _reasoning_text: if reasoning.is_empty() { None } else { Some(reasoning) },
+                    _reasoning_text: if reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(reasoning)
+                    },
                 }),
                 finish_reason,
             }],
@@ -903,9 +916,11 @@ impl OpenAIProvider {
         let mut req_builder = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream");
+        if let Some(value) = bearer_authorization(&self.config.api_key) {
+            req_builder = req_builder.header("Authorization", value);
+        }
 
         if let Some(org) = &self.config.organization {
             req_builder = req_builder.header("OpenAI-Organization", org);
@@ -1102,8 +1117,8 @@ where
 mod tests {
     use super::*;
     use crate::custom_fetch::{
-        register_custom_fetch_proxy, unregister_custom_fetch_proxy, CustomFetchProxy,
-        CustomFetchRequest, CustomFetchResponse, CustomFetchStreamResponse,
+        CustomFetchProxy, CustomFetchRequest, CustomFetchResponse, CustomFetchStreamResponse,
+        register_custom_fetch_proxy, unregister_custom_fetch_proxy,
     };
     use async_trait::async_trait;
     use futures::stream;
@@ -1240,5 +1255,24 @@ mod tests {
             delta.first(),
             Some(StreamEvent::ToolCallDelta { id, input }) if id == "tool-call-0" && input == "{\"cmd\":\"ls\"}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod auth_header_tests {
+    use super::bearer_authorization;
+
+    #[test]
+    fn omits_bearer_header_for_no_auth_compatible_endpoints() {
+        assert_eq!(bearer_authorization(""), None);
+        assert_eq!(bearer_authorization("   "), None);
+    }
+
+    #[test]
+    fn adds_bearer_header_when_api_key_exists() {
+        assert_eq!(
+            bearer_authorization("fixture-key").as_deref(),
+            Some("Bearer fixture-key")
+        );
     }
 }

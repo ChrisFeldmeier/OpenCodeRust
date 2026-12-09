@@ -16,6 +16,7 @@ pub struct LocalMcpConfig {
 #[derive(Debug, Clone)]
 pub struct RemoteMcpConfig {
     pub url: String,
+    pub headers: Option<HashMap<String, String>>,
     pub oauth_enabled: bool,
     pub client_id: Option<String>,
     pub authorization_url: Option<String>,
@@ -230,7 +231,7 @@ impl McpOAuthManager {
                     }
                 }
             }
-            McpRuntimeConfig::Remote(_) => {
+            McpRuntimeConfig::Remote(remote) => {
                 if oauth_required && oauth_status != Some(McpOAuthStatus::Authorized) {
                     self.log_event(server_name, "info", "Remote MCP requires OAuth")
                         .await;
@@ -244,23 +245,59 @@ impl McpOAuthManager {
                         oauth_status,
                     }
                 } else {
-                    self.log_event(
-                        server_name,
-                        "error",
-                        "Remote MCP transport is not implemented in opencode-rust-rewrite",
-                    )
-                    .await;
-                    McpServerInfo {
-                        name: server_name.to_string(),
-                        status: "failed".to_string(),
-                        tools: 0,
-                        resources: 0,
-                        error: Some(
-                            "Remote MCP transport is not implemented in opencode-rust-rewrite"
-                                .to_string(),
-                        ),
-                        oauth_required,
-                        oauth_status,
+                    match self
+                        .clients
+                        .add_http(server_name.to_string(), remote.url, remote.headers, None)
+                        .await
+                    {
+                        Ok(_client) => {
+                            let tools = self
+                                .clients
+                                .tool_registry()
+                                .list_for_server(server_name)
+                                .await
+                                .len();
+                            self.log_event(
+                                server_name,
+                                "info",
+                                "Connected remote MCP server over Streamable HTTP",
+                            )
+                            .await;
+                            McpServerInfo {
+                                name: server_name.to_string(),
+                                status: "connected".to_string(),
+                                tools,
+                                resources: 0,
+                                error: None,
+                                oauth_required,
+                                oauth_status,
+                            }
+                        }
+                        Err(error) => {
+                            let status = if matches!(
+                                error,
+                                opencode_mcp::client::McpClientError::Unauthorized
+                            ) {
+                                "needs_auth"
+                            } else {
+                                "failed"
+                            };
+                            self.log_event(
+                                server_name,
+                                "error",
+                                format!("Remote MCP connect failed: {}", error),
+                            )
+                            .await;
+                            McpServerInfo {
+                                name: server_name.to_string(),
+                                status: status.to_string(),
+                                tools: 0,
+                                resources: 0,
+                                error: Some(error.to_string()),
+                                oauth_required,
+                                oauth_status,
+                            }
+                        }
                     }
                 }
             }
@@ -377,17 +414,22 @@ impl McpOAuthManager {
         _code: &str,
     ) -> Result<McpServerInfo, McpOAuthError> {
         self.managed_server(server_name).await?;
+        let message = "OAuth authorization-code exchange is not wired to the MCP client; refusing to mark this server authorized";
 
         let mut states = self.oauth_states.write().await;
         let state = states
             .get_mut(server_name)
             .ok_or_else(|| McpOAuthError::OAuthFailed("No pending OAuth flow".to_string()))?;
-        state.status = McpOAuthStatus::Authorized;
+        state.status = McpOAuthStatus::Failed;
         drop(states);
-        self.log_event(server_name, "info", "OAuth callback completed")
-            .await;
 
-        self.connect(server_name).await
+        if let Some(info) = self.statuses.write().await.get_mut(server_name) {
+            info.status = "needs_auth".to_string();
+            info.oauth_status = Some(McpOAuthStatus::Failed);
+            info.error = Some(message.to_string());
+        }
+        self.log_event(server_name, "error", message).await;
+        Err(McpOAuthError::OAuthFailed(message.to_string()))
     }
 
     pub async fn authenticate(&self, server_name: &str) -> Result<McpServerInfo, McpOAuthError> {
@@ -588,6 +630,7 @@ mod tests {
                 "remote".to_string(),
                 McpRuntimeConfig::Remote(RemoteMcpConfig {
                     url: "https://example.com/mcp".to_string(),
+                    headers: None,
                     oauth_enabled: true,
                     client_id: None,
                     authorization_url: None,
@@ -605,13 +648,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_callback_marks_remote_server_authorized() {
+    async fn oauth_callback_does_not_authorize_without_token_exchange() {
         let manager = McpOAuthManager::new();
         manager
             .add_server(
                 "remote".to_string(),
                 McpRuntimeConfig::Remote(RemoteMcpConfig {
                     url: "https://example.com/mcp".to_string(),
+                    headers: None,
                     oauth_enabled: true,
                     client_id: None,
                     authorization_url: Some("https://idp.example.com/oauth/authorize".to_string()),
@@ -620,20 +664,21 @@ mod tests {
             )
             .await;
 
-        let oauth_state = manager
+        manager
             .start_oauth("remote")
             .await
             .expect("oauth should start");
-        assert_eq!(
-            oauth_state.authorization_url,
-            "https://idp.example.com/oauth/authorize"
-        );
-
-        let status = manager
-            .handle_callback("remote", "oauth-code")
+        let error = manager
+            .handle_callback("remote", "fake-code")
             .await
-            .expect("callback should update oauth state");
-        assert_eq!(status.oauth_status, Some(McpOAuthStatus::Authorized));
+            .expect_err("stub must not authorize");
+        assert!(matches!(error, McpOAuthError::OAuthFailed(_)));
+        let status = manager
+            .get_server("remote")
+            .await
+            .expect("remote server should exist");
+        assert_eq!(status.status, "needs_auth");
+        assert_eq!(status.oauth_status, Some(McpOAuthStatus::Failed));
     }
 
     #[tokio::test]
@@ -644,6 +689,7 @@ mod tests {
                 "remote".to_string(),
                 McpRuntimeConfig::Remote(RemoteMcpConfig {
                     url: "https://example.com/mcp".to_string(),
+                    headers: None,
                     oauth_enabled: true,
                     client_id: None,
                     authorization_url: None,
@@ -656,10 +702,7 @@ mod tests {
             .start_oauth("remote")
             .await
             .expect("oauth should start");
-        manager
-            .handle_callback("remote", "oauth-code")
-            .await
-            .expect("callback should authorize");
+        let _ = manager.handle_callback("remote", "fake-code").await;
 
         assert!(manager.remove_oauth("remote").await);
 

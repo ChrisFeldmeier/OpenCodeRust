@@ -1,14 +1,14 @@
 use axum::{
+    Json, Router,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::Request,
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
     response::sse::{Event, Sse},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
 use futures::stream::Stream;
 use once_cell::sync::Lazy;
@@ -18,10 +18,10 @@ use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, Mutex, Notify, OnceCell, RwLock};
+use tokio::sync::{Mutex, Notify, OnceCell, RwLock, broadcast, mpsc};
 use tokio_stream::{
-    wrappers::{BroadcastStream, ReceiverStream},
     StreamExt,
+    wrappers::{BroadcastStream, ReceiverStream},
 };
 
 use crate::mcp_oauth::{
@@ -33,11 +33,11 @@ use crate::pty::{PtyManager, PtySession as PtySessionStruct, PtySubscription};
 use crate::worktree::{self, WorktreeInfo as WorktreeInfoStruct};
 use crate::{ApiError, Result, ServerState};
 use opencode_agent::{AgentMode, AgentRegistry};
-use opencode_config::{load_config, Config as AppConfig, McpServerConfig as LoadedMcpServerConfig};
+use opencode_config::{Config as AppConfig, McpServerConfig as LoadedMcpServerConfig, load_config};
 use opencode_plugin::subprocess::{PluginAuthBridge, PluginLoader, PluginSubprocessError};
 use opencode_provider::{
-    temperature_for_model, top_p_for_model, AuthInfo, AuthMethodType, ModelsData, ModelsDevInfo,
-    ModelsRegistry,
+    AuthInfo, AuthMethodType, ModelsData, ModelsDevInfo, ModelsRegistry, temperature_for_model,
+    top_p_for_model,
 };
 
 pub fn router() -> Router<Arc<ServerState>> {
@@ -55,7 +55,10 @@ pub fn router() -> Router<Arc<ServerState>> {
         .route("/auth/{id}", put(set_auth).delete(delete_auth))
         .route("/doc", get(get_doc))
         .route("/log", post(write_log))
-        .nest("/session", session_routes().layer(middleware::from_fn(inject_opencode_directory)))
+        .nest(
+            "/session",
+            session_routes().layer(middleware::from_fn(inject_opencode_directory)),
+        )
         .nest("/provider", provider_routes())
         .nest("/config", config_routes())
         .nest("/mcp", mcp_routes())
@@ -800,6 +803,7 @@ fn part_type_name(part_type: &opencode_session::PartType) -> &'static str {
         opencode_session::PartType::Subtask { .. } => "subtask",
         opencode_session::PartType::Retry { .. } => "retry",
         opencode_session::PartType::Compaction { .. } => "compaction",
+        opencode_session::PartType::Legacy { .. } => "legacy",
     }
 }
 
@@ -921,11 +925,51 @@ fn message_to_info(session_id: &str, message: &opencode_session::SessionMessage)
             .map(|s| s.to_string()),
         cost,
         tokens: MessageTokensInfo {
-            input: usage.input_tokens,
-            output: usage.output_tokens,
-            reasoning: usage.reasoning_tokens,
-            cache_read: usage.cache_read_tokens,
-            cache_write: usage.cache_write_tokens,
+            input: if usage.input_tokens > 0 {
+                usage.input_tokens
+            } else {
+                message
+                    .metadata
+                    .get("tokens_input")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            },
+            output: if usage.output_tokens > 0 {
+                usage.output_tokens
+            } else {
+                message
+                    .metadata
+                    .get("tokens_output")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            },
+            reasoning: if usage.reasoning_tokens > 0 {
+                usage.reasoning_tokens
+            } else {
+                message
+                    .metadata
+                    .get("tokens_reasoning")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            },
+            cache_read: if usage.cache_read_tokens > 0 {
+                usage.cache_read_tokens
+            } else {
+                message
+                    .metadata
+                    .get("tokens_cache_read")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            },
+            cache_write: if usage.cache_write_tokens > 0 {
+                usage.cache_write_tokens
+            } else {
+                message
+                    .metadata
+                    .get("tokens_cache_write")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            },
         },
     }
 }
@@ -2001,10 +2045,13 @@ async fn prompt_async(
         .message
         .clone()
         .or_else(|| {
-            req.parts.as_ref().map(|p| {
-                let s = text_from_parts(p);
-                if s.is_empty() { None } else { Some(s) }
-            }).flatten()
+            req.parts
+                .as_ref()
+                .map(|p| {
+                    let s = text_from_parts(p);
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .flatten()
         })
         .unwrap_or_default();
     session.add_user_message(&message_text);
@@ -2558,6 +2605,7 @@ pub struct McpConfigInput {
     pub args: Option<Vec<String>>,
     pub env: Option<HashMap<String, String>>,
     pub environment: Option<HashMap<String, String>>,
+    pub headers: Option<HashMap<String, String>>,
     pub url: Option<String>,
     pub enabled: Option<bool>,
     pub timeout: Option<u64>,
@@ -2732,6 +2780,7 @@ fn parse_runtime_from_request(config: McpConfigInput) -> Result<(McpRuntimeConfi
         return Ok((
             McpRuntimeConfig::Remote(RemoteMcpConfig {
                 url,
+                headers: config.headers,
                 oauth_enabled,
                 client_id: config.client_id,
                 authorization_url: config.authorization_url,
@@ -2803,7 +2852,11 @@ fn parse_runtime_from_loaded_config(
                 return Ok(Some((
                     McpRuntimeConfig::Remote(RemoteMcpConfig {
                         url,
-                        oauth_enabled: true,
+                        headers: server.headers,
+                        oauth_enabled: !matches!(
+                            server.oauth,
+                            Some(opencode_config::McpOAuthConfig::Disabled(false))
+                        ),
                         client_id: server.client_id,
                         authorization_url: server.authorization_url,
                     }),

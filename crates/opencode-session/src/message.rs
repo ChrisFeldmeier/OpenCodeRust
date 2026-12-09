@@ -103,6 +103,11 @@ pub enum PartType {
     Compaction {
         summary: String,
     },
+    /// Lossless fallback for legacy part variants not modeled by this version.
+    Legacy {
+        legacy_type: String,
+        data: serde_json::Value,
+    },
 }
 
 impl SessionMessage {
@@ -113,7 +118,11 @@ impl SessionMessage {
             role: MessageRole::User,
             parts: vec![MessagePart {
                 id: format!("prt_{}", uuid::Uuid::new_v4()),
-                part_type: PartType::Text { text: text.into(), synthetic: None, ignored: None },
+                part_type: PartType::Text {
+                    text: text.into(),
+                    synthetic: None,
+                    ignored: None,
+                },
                 created_at: Utc::now(),
                 message_id: None,
             }],
@@ -138,7 +147,11 @@ impl SessionMessage {
     pub fn add_text(&mut self, text: impl Into<String>) {
         self.parts.push(MessagePart {
             id: format!("prt_{}", uuid::Uuid::new_v4()),
-            part_type: PartType::Text { text: text.into(), synthetic: None, ignored: None },
+            part_type: PartType::Text {
+                text: text.into(),
+                synthetic: None,
+                ignored: None,
+            },
             created_at: Utc::now(),
             message_id: None,
         });
@@ -252,5 +265,31 @@ impl SessionMessage {
             })
             .collect::<Vec<_>>()
             .join("")
+    }
+}
+
+#[cfg(test)]
+mod legacy_part_tests {
+    use super::{MessagePart, PartType};
+
+    #[test]
+    fn legacy_tool_history_parts_deserialize_without_losing_payload() {
+        let raw = r#"[
+            {"id":"part-call","part_type":{"type":"toolCall","id":"call-1","name":"bash","input":{"command":"pwd"}},"created_at":"2026-01-01T00:00:00Z","message_id":"msg-1"},
+            {"id":"part-result","part_type":{"type":"toolResult","tool_call_id":"call-1","content":"/tmp","is_error":false},"created_at":"2026-01-01T00:00:00Z","message_id":"msg-1"},
+            {"id":"part-legacy","part_type":{"type":"legacy","legacy_type":"tool","data":{"callID":"call-1","tool":"bash","state":{"status":"completed"}}},"created_at":"2026-01-01T00:00:00Z","message_id":"msg-1"}
+        ]"#;
+        let parts: Vec<MessagePart> =
+            serde_json::from_str(raw).expect("legacy message parts parse");
+        assert_eq!(parts.len(), 3);
+        assert!(
+            matches!(&parts[0].part_type, PartType::ToolCall { id, name, .. } if id == "call-1" && name == "bash")
+        );
+        assert!(
+            matches!(&parts[1].part_type, PartType::ToolResult { tool_call_id, content, is_error } if tool_call_id == "call-1" && content == "/tmp" && !is_error)
+        );
+        assert!(
+            matches!(&parts[2].part_type, PartType::Legacy { legacy_type, data } if legacy_type == "tool" && data["callID"] == "call-1")
+        );
     }
 }
