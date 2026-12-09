@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::protocol::{JsonRpcMessage, JsonRpcRequest};
 use crate::McpClientError;
+use crate::protocol::{JsonRpcMessage, JsonRpcRequest};
 
 // ---------------------------------------------------------------------------
 // Transport trait
@@ -26,6 +26,9 @@ pub trait McpTransport: Send + Sync {
 pub struct StdioTransport {
     process: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
+    // Keep one buffered reader for the lifetime of the process. Recreating a
+    // BufReader per message can discard bytes it prefetched from the pipe.
+    stdout: Mutex<BufReader<ChildStdout>>,
 }
 
 impl StdioTransport {
@@ -54,10 +57,15 @@ impl StdioTransport {
             .stdin
             .take()
             .ok_or_else(|| McpClientError::TransportError("Failed to get stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpClientError::TransportError("Failed to get stdout".to_string()))?;
 
         Ok(Self {
             process: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
+            stdout: Mutex::new(BufReader::new(stdout)),
         })
     }
 }
@@ -74,7 +82,9 @@ impl McpTransport for StdioTransport {
             McpClientError::ProtocolError(format!("Failed to serialize request: {}", e))
         })?;
 
-        let message = format!("Content-Length: {}\r\n\r\n{}", content.len(), content);
+        // MCP stdio transport is newline-delimited JSON-RPC, not the
+        // Content-Length framing used by the plugin subprocess protocol.
+        let message = format!("{}\n", content);
 
         stdin
             .write_all(message.as_bytes())
@@ -90,54 +100,50 @@ impl McpTransport for StdioTransport {
     }
 
     async fn receive(&self) -> Result<Option<JsonRpcMessage>, McpClientError> {
-        let mut process_guard = self.process.lock().await;
-        let child = process_guard
-            .as_mut()
-            .ok_or_else(|| McpClientError::TransportError("Process not running".to_string()))?;
-
-        let stdout = child
-            .stdout
-            .as_mut()
-            .ok_or_else(|| McpClientError::TransportError("No stdout".to_string()))?;
-
-        let mut reader = BufReader::new(stdout);
-        let mut header_line = String::new();
-        loop {
-            header_line.clear();
-            let bytes_read = reader.read_line(&mut header_line).await.map_err(|e| {
-                McpClientError::TransportError(format!("Failed to read header: {}", e))
-            })?;
-
-            if bytes_read == 0 {
-                return Ok(None);
-            }
-
-            let trimmed = header_line.trim();
-
-            if trimmed.is_empty() {
-                break;
-            }
-
-            if trimmed.starts_with("Content-Length:") {
-                let content_length: usize = trimmed[15..].trim().parse().map_err(|e| {
-                    McpClientError::ProtocolError(format!("Invalid content length: {}", e))
-                })?;
-
-                let mut content_buf = vec![0u8; content_length];
-                reader.read_exact(&mut content_buf).await.map_err(|e| {
-                    McpClientError::TransportError(format!("Failed to read content: {}", e))
-                })?;
-
-                let content = String::from_utf8_lossy(&content_buf);
-                let message = JsonRpcMessage::from_str(&content).map_err(|e| {
-                    McpClientError::ProtocolError(format!("Failed to parse message: {}", e))
-                })?;
-
-                return Ok(Some(message));
-            }
+        let mut reader = self.stdout.lock().await;
+        let mut first_line = String::new();
+        let bytes_read = reader.read_line(&mut first_line).await.map_err(|e| {
+            McpClientError::TransportError(format!("Failed to read MCP message: {}", e))
+        })?;
+        if bytes_read == 0 {
+            return Ok(None);
         }
 
-        Ok(None)
+        let trimmed = first_line.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        // Be liberal when reading: accept legacy Content-Length framed peers,
+        // while emitting the MCP-standard newline-delimited format above.
+        let content = if let Some(length) = trimmed.strip_prefix("Content-Length:") {
+            let content_length: usize = length.trim().parse().map_err(|e| {
+                McpClientError::ProtocolError(format!("Invalid content length: {}", e))
+            })?;
+            let mut header_line = String::new();
+            loop {
+                header_line.clear();
+                let n = reader.read_line(&mut header_line).await.map_err(|e| {
+                    McpClientError::TransportError(format!("Failed to read MCP headers: {}", e))
+                })?;
+                if n == 0 || header_line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut content_buf = vec![0u8; content_length];
+            reader.read_exact(&mut content_buf).await.map_err(|e| {
+                McpClientError::TransportError(format!("Failed to read MCP content: {}", e))
+            })?;
+            String::from_utf8(content_buf).map_err(|e| {
+                McpClientError::ProtocolError(format!("MCP message is not UTF-8: {}", e))
+            })?
+        } else {
+            trimmed.to_string()
+        };
+
+        JsonRpcMessage::from_str(&content).map(Some).map_err(|e| {
+            McpClientError::ProtocolError(format!("Failed to parse MCP message: {}", e))
+        })
     }
 
     async fn close(&self) -> Result<(), McpClientError> {

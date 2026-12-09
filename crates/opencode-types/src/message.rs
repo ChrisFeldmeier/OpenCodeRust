@@ -85,6 +85,11 @@ pub enum PartType {
     Compaction {
         summary: String,
     },
+    /// Lossless fallback for legacy OpenCode part variants not modeled yet.
+    Legacy {
+        legacy_type: String,
+        data: serde_json::Value,
+    },
 }
 
 impl SessionMessage {

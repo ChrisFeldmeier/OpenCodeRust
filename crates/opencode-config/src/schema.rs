@@ -28,13 +28,17 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<HashMap<String, CommandConfig>>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_skills_config",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub skills: Option<SkillsConfig>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watcher: Option<WatcherConfig>,
 
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "plugins", skip_serializing_if = "Vec::is_empty")]
     pub plugin: Vec<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,7 +80,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<HashMap<String, ProviderConfig>>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_mcp_config",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mcp: Option<HashMap<String, McpServerConfig>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,6 +394,29 @@ pub struct SkillsConfig {
     pub urls: Vec<String>,
 }
 
+/// Accept both the legacy OpenCode form (`skills: ["path"]`) and the
+/// structured form (`skills: { paths: [...], urls: [...] }`).
+fn deserialize_skills_config<'de, D>(deserializer: D) -> Result<Option<SkillsConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SkillsInput {
+        Paths(Vec<String>),
+        Structured(SkillsConfig),
+    }
+
+    let input = Option::<SkillsInput>::deserialize(deserializer)?;
+    Ok(input.map(|value| match value {
+        SkillsInput::Paths(paths) => SkillsConfig {
+            paths,
+            urls: Vec::new(),
+        },
+        SkillsInput::Structured(config) => config,
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WatcherConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -489,8 +520,42 @@ pub struct ModelVariantConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpServerConfig {
-    Enabled { enabled: bool },
+    // Try the full shape first. The minimal `{ enabled: bool }` variant must
+    // not swallow full server objects because serde ignores unknown fields by
+    // default for struct variants in an untagged enum.
     Full(McpServer),
+    Enabled { enabled: bool },
+}
+
+/// Accept the current flat MCP map and the legacy `{ servers: { ... } }`
+/// wrapper. Direct entries win if the same server is specified twice.
+fn deserialize_mcp_config<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, McpServerConfig>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<HashMap<String, serde_json::Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+
+    let mut parsed = HashMap::new();
+    if let Some(servers) = raw.get("servers").and_then(serde_json::Value::as_object) {
+        for (name, value) in servers {
+            let server = serde_json::from_value::<McpServerConfig>(value.clone())
+                .map_err(serde::de::Error::custom)?;
+            parsed.insert(name.clone(), server);
+        }
+    }
+    for (name, value) in raw {
+        if name == "servers" {
+            continue;
+        }
+        let server =
+            serde_json::from_value::<McpServerConfig>(value).map_err(serde::de::Error::custom)?;
+        parsed.insert(name, server);
+    }
+    Ok(Some(parsed))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1226,6 +1291,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_legacy_skills_path_array() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "skills": ["/home/test/.opencode/plugins/ponytail/skills"]
+        }))
+        .unwrap();
+        assert_eq!(
+            config.skills.unwrap().paths,
+            vec!["/home/test/.opencode/plugins/ponytail/skills"]
+        );
+    }
+
+    #[test]
+    fn parses_full_mcp_server_instead_of_enabled_shorthand() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "mcp": {
+                "excel": {
+                    "type": "local",
+                    "command": ["python3", "server.py"],
+                    "enabled": true,
+                    "timeout": 30000
+                },
+                "supabase": {
+                    "type": "remote",
+                    "url": "https://example.invalid/mcp",
+                    "enabled": true
+                }
+            }
+        }))
+        .unwrap();
+        let mcp = config.mcp.unwrap();
+        match mcp.get("excel").unwrap() {
+            McpServerConfig::Full(server) => {
+                assert_eq!(server.command, vec!["python3", "server.py"]);
+                assert_eq!(server.enabled, Some(true));
+                assert_eq!(server.timeout, Some(30000));
+            }
+            _ => panic!("full local MCP config parsed as enabled shorthand"),
+        }
+        match mcp.get("supabase").unwrap() {
+            McpServerConfig::Full(server) => {
+                assert_eq!(server.url.as_deref(), Some("https://example.invalid/mcp"))
+            }
+            _ => panic!("full remote MCP config parsed as enabled shorthand"),
+        }
+    }
+
+    #[test]
     fn merges_nested_structs_without_losing_existing_fields() {
         let mut base = Config {
             keybinds: Some(KeybindsConfig {
@@ -1342,6 +1454,27 @@ mod tests {
 
         assert_eq!(base.disabled_providers, vec!["google".to_string()]);
         assert_eq!(base.enabled_providers, vec!["openai".to_string()]);
+    }
+
+    #[test]
+    fn parses_legacy_nested_mcp_servers_map() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "mcp": {
+                "excel": { "type": "local", "command": ["python3", "excel.py"] },
+                "servers": {
+                    "firefox": { "type": "local", "command": ["npx", "firefox-mcp"], "enabled": true },
+                    "playwright": { "type": "local", "command": ["npx", "playwright-mcp"], "enabled": true }
+                }
+            }
+        })).unwrap();
+        let mcp = config.mcp.unwrap();
+        assert_eq!(mcp.len(), 3);
+        assert!(matches!(mcp.get("firefox"), Some(McpServerConfig::Full(_))));
+        assert!(matches!(
+            mcp.get("playwright"),
+            Some(McpServerConfig::Full(_))
+        ));
+        assert!(matches!(mcp.get("excel"), Some(McpServerConfig::Full(_))));
     }
 
     #[test]

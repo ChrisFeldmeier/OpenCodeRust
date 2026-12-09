@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{Mutex, broadcast};
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -18,10 +18,11 @@ use opencode_plugin::subprocess::{
     PluginAuthBridge, PluginContext, PluginFetchRequest, PluginLoader,
 };
 use opencode_provider::{
-    bootstrap_config_from_raw, create_registry_from_bootstrap_config, register_custom_fetch_proxy,
-    unregister_custom_fetch_proxy, AuthInfo, AuthManager, ConfigModel as BootstrapConfigModel,
+    AuthInfo, AuthManager, ConfigModel as BootstrapConfigModel,
     ConfigProvider as BootstrapConfigProvider, CustomFetchProxy, CustomFetchRequest,
     CustomFetchResponse, CustomFetchStreamResponse, ProviderError, ProviderRegistry,
+    bootstrap_config_from_raw, create_registry_from_bootstrap_config, register_custom_fetch_proxy,
+    unregister_custom_fetch_proxy,
 };
 use opencode_session::SessionManager;
 use opencode_storage::{Database, MessageRepository, SessionRepository};
@@ -184,7 +185,10 @@ impl ServerState {
         let mut manager = self.sessions.lock().await;
 
         for mut stored in stored_sessions {
-            let stored_messages = message_repo.list_for_session(&stored.id).await?;
+            let mut stored_messages = message_repo.list_for_session(&stored.id).await?;
+            for message in &mut stored_messages {
+                restore_legacy_message_metadata(message);
+            }
             stored.messages = stored_messages;
             let session: opencode_session::Session =
                 serde_json::from_value(serde_json::to_value(stored)?)?;
@@ -235,6 +239,69 @@ impl ServerState {
         }
 
         Ok(())
+    }
+}
+
+/// Rehydrate metadata embedded by the legacy database importer.
+fn restore_legacy_message_metadata(message: &mut opencode_types::SessionMessage) {
+    let legacy_metadata = message.parts.iter().find_map(|part| match &part.part_type {
+        opencode_types::PartType::Legacy { legacy_type, data }
+            if legacy_type == "_message_metadata" =>
+        {
+            Some(data.clone())
+        }
+        _ => None,
+    });
+    let Some(data) = legacy_metadata else {
+        return;
+    };
+
+    for (source, target) in [
+        ("agent", "agent"),
+        ("mode", "mode"),
+        ("finish", "finish_reason"),
+        ("error", "error"),
+        ("cost", "cost"),
+    ] {
+        if let Some(value) = data.get(source) {
+            let value = if target == "error" && !value.is_string() {
+                serde_json::Value::String(value.to_string())
+            } else {
+                value.clone()
+            };
+            message.metadata.insert(target.to_string(), value);
+        }
+    }
+    if let Some(value) = data.get("modelID") {
+        message
+            .metadata
+            .insert("model_id".to_string(), value.clone());
+    }
+    if let Some(value) = data.get("providerID") {
+        message
+            .metadata
+            .insert("model_provider".to_string(), value.clone());
+    }
+    if let Some(tokens) = data.get("tokens") {
+        for (source, target) in [
+            ("input", "tokens_input"),
+            ("output", "tokens_output"),
+            ("reasoning", "tokens_reasoning"),
+        ] {
+            if let Some(value) = tokens.get(source) {
+                message.metadata.insert(target.to_string(), value.clone());
+            }
+        }
+        if let Some(cache) = tokens.get("cache") {
+            for (source, target) in [
+                ("read", "tokens_cache_read"),
+                ("write", "tokens_cache_write"),
+            ] {
+                if let Some(value) = cache.get(source) {
+                    message.metadata.insert(target.to_string(), value.clone());
+                }
+            }
+        }
     }
 }
 
@@ -636,10 +703,46 @@ mod tests {
             .sync_sessions_to_storage()
             .await
             .expect("delete sync should succeed");
-        assert!(session_repo
-            .get(&session_id)
-            .await
-            .expect("get should succeed")
-            .is_none());
+        assert!(
+            session_repo
+                .get(&session_id)
+                .await
+                .expect("get should succeed")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod legacy_metadata_tests {
+    use super::restore_legacy_message_metadata;
+    use chrono::Utc;
+    use std::collections::HashMap;
+
+    #[test]
+    fn legacy_message_envelope_restores_model_usage_and_agent_metadata() {
+        let mut message = opencode_types::SessionMessage {
+            id: "msg-1".into(),
+            session_id: "ses-1".into(),
+            role: opencode_types::MessageRole::Assistant,
+            parts: vec![opencode_types::MessagePart {
+                id: "meta-1".into(),
+                created_at: Utc::now(),
+                message_id: Some("msg-1".into()),
+                part_type: opencode_types::PartType::Legacy {
+                    legacy_type: "_message_metadata".into(),
+                    data: serde_json::json!({"agent":"build","mode":"code","modelID":"model-x","providerID":"provider-y","finish":"stop","cost":0.25,"tokens":{"input":11,"output":7,"reasoning":3,"cache":{"read":2,"write":1}}}),
+                },
+            }],
+            created_at: Utc::now(),
+            metadata: HashMap::new(),
+        };
+        restore_legacy_message_metadata(&mut message);
+        assert_eq!(message.metadata["agent"], "build");
+        assert_eq!(message.metadata["model_id"], "model-x");
+        assert_eq!(message.metadata["model_provider"], "provider-y");
+        assert_eq!(message.metadata["tokens_input"], 11);
+        assert_eq!(message.metadata["tokens_cache_read"], 2);
+        assert_eq!(message.metadata["finish_reason"], "stop");
     }
 }

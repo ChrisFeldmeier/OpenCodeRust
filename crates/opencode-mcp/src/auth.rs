@@ -11,11 +11,20 @@ use tokio::fs;
 /// OAuth tokens obtained from the authorization server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthTokens {
+    #[serde(rename = "accessToken", alias = "access_token")]
     pub access_token: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "refreshToken",
+        alias = "refresh_token",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub refresh_token: Option<String>,
     /// Unix timestamp (seconds) at which the access token expires.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "expiresAt",
+        alias = "expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expires_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -24,12 +33,25 @@ pub struct OAuthTokens {
 /// Dynamically-registered (or pre-configured) client information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClientInfo {
+    #[serde(rename = "clientId", alias = "client_id")]
     pub client_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "clientSecret",
+        alias = "client_secret",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_secret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "clientIdIssuedAt",
+        alias = "client_id_issued_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_id_issued_at: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "clientSecretExpiresAt",
+        alias = "client_secret_expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_secret_expires_at: Option<f64>,
 }
 
@@ -38,14 +60,30 @@ pub struct OAuthClientInfo {
 pub struct AuthEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<OAuthTokens>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "clientInfo",
+        alias = "client_info",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_info: Option<OAuthClientInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "codeVerifier",
+        alias = "code_verifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub code_verifier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "oauthState",
+        alias = "oauth_state",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub oauth_state: Option<String>,
     /// The server URL these credentials belong to – invalidated on URL change.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "serverUrl",
+        alias = "server_url",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub server_url: Option<String>,
 }
 /// Resolve the path to the auth JSON file.
@@ -73,7 +111,14 @@ async fn write_all(data: &HashMap<String, AuthEntry>) -> Result<(), std::io::Err
     }
     let json = serde_json::to_string_pretty(data)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(&path, json).await
+    let temp_path = path.with_extension("json.tmp");
+    fs::write(&temp_path, json).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    fs::rename(&temp_path, &path).await
 }
 
 // ---------------------------------------------------------------------------
@@ -191,5 +236,72 @@ pub fn is_token_expired(entry: &AuthEntry) -> Option<bool> {
             Some(exp < now)
         }
         None => Some(false),
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::AuthEntry;
+    use std::collections::HashMap;
+
+    #[test]
+    fn reads_typescript_camel_case_mcp_auth_store() {
+        let json = r#"{"supabase":{"serverUrl":"https://example.invalid/mcp","clientInfo":{"clientId":"fixture-client","clientSecret":"fixture-secret","clientSecretExpiresAt":0},"tokens":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":2000000000,"scope":"read"}}}"#;
+        let parsed: HashMap<String, AuthEntry> =
+            serde_json::from_str(json).expect("camelCase auth store parses");
+        let entry = parsed.get("supabase").expect("MCP entry exists");
+        assert_eq!(
+            entry.server_url.as_deref(),
+            Some("https://example.invalid/mcp")
+        );
+        assert_eq!(
+            entry.client_info.as_ref().map(|v| v.client_id.as_str()),
+            Some("fixture-client")
+        );
+        assert_eq!(
+            entry.tokens.as_ref().map(|v| v.access_token.as_str()),
+            Some("fixture-access")
+        );
+        let serialized = serde_json::to_value(&parsed).expect("auth store serializes");
+        assert!(serialized["supabase"]["tokens"]["accessToken"].is_string());
+        assert!(serialized["supabase"]["clientInfo"]["clientId"].is_string());
+        assert_eq!(
+            serialized["supabase"]["serverUrl"],
+            "https://example.invalid/mcp"
+        );
+    }
+
+    #[test]
+    fn parses_real_auth_file_when_fixture_path_is_supplied() {
+        let Ok(path) = std::env::var("OPENCODE_MCP_AUTH_FIXTURE") else {
+            return;
+        };
+        let content = std::fs::read_to_string(path).expect("read supplied auth fixture");
+        let parsed: HashMap<String, AuthEntry> =
+            serde_json::from_str(&content).expect("real MCP auth file parses");
+        let supabase = parsed.get("supabase").expect("Supabase entry exists");
+        assert!(
+            supabase
+                .server_url
+                .as_deref()
+                .is_some_and(|url| !url.is_empty())
+        );
+        assert!(
+            supabase
+                .tokens
+                .as_ref()
+                .is_some_and(|tokens| !tokens.access_token.is_empty())
+        );
+    }
+
+    #[test]
+    fn reads_legacy_snake_case_auth_entries_too() {
+        let json = r#"{"example":{"server_url":"https://example.invalid","tokens":{"access_token":"fixture"}}}"#;
+        let parsed: HashMap<String, AuthEntry> =
+            serde_json::from_str(json).expect("snake_case auth store parses");
+        assert_eq!(
+            parsed["example"].tokens.as_ref().unwrap().access_token,
+            "fixture"
+        );
     }
 }
